@@ -1,200 +1,176 @@
-# AetherHound – Air-Gapped Signal Anomaly Detection
+# AetherHound - Air-Gapped Signal Anomaly Detection
 
-## Project Overview
+Cybersecurity Internship Project | Infotact Solutions | Project 1
 
-AetherHound is a software-based prototype designed to analyse audio signals and detect unusual frequency patterns that may indicate suspicious activity in air-gapped environments.
+AetherHound detects **covert channels** in air-gapped servers. Malware on an air-gapped
+machine can make the CPU fan pulse in a pattern (like Morse code). A microphone or radio
+nearby can hear this pattern and steal data. AetherHound learns what normal sound looks
+like and raises an alert when it finds a hidden signal.
 
-The project uses Python-based signal processing techniques to generate, analyse, filter, and visualise audio signals. It also includes a frequency-based anomaly detection module and a desktop dashboard.
+This is a **software-only prototype**. I did not have the hardware from the project brief
+(Raspberry Pi, HackRF SDR, ultrasonic microphones), so the signals are simulated or recorded
+with a normal microphone.
 
-**Project Domain:** Hardware Security / Signal Analysis  
-**Project Type:** Software-only Prototype  
-**Programming Language:** Python
+## Features
 
-## Objectives
+| Area | What it does |
+|---|---|
+| Signal simulation | Normal and suspicious audio files, a mock fan malware pulse pattern (`fan_pulse.csv`) |
+| Signal processing | Waveforms, STFT spectrograms, 2400-2600 Hz bandpass filter |
+| Rule-based detector | Band RMS compared with a threshold from the normal samples |
+| ML detector | Autoencoder (PyTorch) trained only on normal audio |
+| Alerts | Terminal alert with red flash and buzzer, alert log with timestamps |
+| Interfaces | Terminal waterfall, Tkinter dashboard, Flask web page |
 
-- Generate normal and suspicious audio signals.
-- Record audio using a microphone.
-- Analyse audio waveforms and frequency patterns.
-- Generate spectrograms for signal visualisation.
-- Apply bandpass filtering to isolate selected frequency ranges.
-- Detect unusual frequency activity.
-- Display analysis results through a CLI and desktop dashboard.
+## How detection works
 
-## Implemented Features
+**Rule-based:** the covert burst in my simulation is at 2500 Hz, so the detector measures the
+RMS of the 2400-2600 Hz band. Threshold = 1.5 x the highest band RMS of the normal files.
+If the band RMS is above the threshold, the result is ALERT, otherwise NORMAL.
 
-### 1. Audio Signal Generation
-- Generates synthetic normal audio samples.
-- Generates suspicious audio samples containing selected frequency bursts.
-- Creates simulated fan-speed pulse patterns.
+**Autoencoder:** each spectrogram column (one moment of sound, 117 frequency values) is one
+input. The network compresses it to 12 values and rebuilds it. It is trained only on normal
+audio, so a covert signal is rebuilt badly and the reconstruction error is high. An ALERT needs
+5 high-error columns in a row, so single noisy columns are ignored.
 
-### 2. Audio Recording and Analysis
-- Records audio using a regular microphone.
-- Reads and analyses WAV files.
-- Calculates signal properties such as duration, amplitude, and RMS.
+**Why band RMS and not overall RMS?** Overall RMS missed the covert signal, because the test
+audio had a lower overall RMS (0.23) than the normal audio (0.50). The burst only stands out
+inside the selected band.
 
-### 3. Signal Processing
-- Generates waveform visualisations.
-- Generates spectrograms using Short-Time Fourier Transform (STFT).
-- Applies Butterworth bandpass filtering.
-- Analyses the selected 2400–2600 Hz frequency band.
+## Results
 
-### 4. Frequency-Based Anomaly Detection
-- Calculates normal baseline frequency-band RMS.
-- Applies a threshold based on the normal baseline.
-- Classifies tested audio samples as NORMAL or ALERT.
+Test on 3 normal and 3 test files:
 
-**Detection formula:**
+| File | Expected | Rule-based | Autoencoder | Columns above threshold |
+|---|---|---|---|---|
+| normal_01.wav | NORMAL | NORMAL | NORMAL | 0.0 % |
+| normal_02.wav | NORMAL | NORMAL | NORMAL | 0.0 % |
+| normal_03.wav | NORMAL | NORMAL | NORMAL | 0.0 % |
+| test_01.wav | ALERT | ALERT | ALERT | 100.0 % |
+| test_02.wav | ALERT | ALERT | ALERT | 17.3 % |
+| test_03.wav | ALERT | ALERT | ALERT | 17.4 % |
 
-`Detection Threshold = Normal Baseline RMS × 1.5`
+Both detectors got 6 of 6 files right. For `test_02` and `test_03` only the burst moments
+are flagged. `test_01` is flagged in every column, because the whole file is different from
+the normal audio, not only the burst. This is a small test: the autoencoder is trained on only
+3 normal files, so the 0 % false alarm is measured on its own training data.
 
-### 5. Visualisation
-- CLI spectrum waterfall using stored audio samples.
-- Desktop dashboard for displaying project results.
-- Simulated audio waveform visualisation.
-- Live microphone waveform visualisation.
+![Spectrogram of normal and test audio](data/test/spectrogram.png)
 
-## Test Results
+![Autoencoder training loss](data/ml/training_loss.png)
 
-The frequency-based detector was tested using a small simulated dataset.
+## Project structure
 
-| Test | Result |
-|---|---:|
-| Normal samples passed | 3/3 |
-| Suspicious samples detected | 3/3 |
-| Frequency band | 2400–2600 Hz |
-| Normal baseline RMS | 0.006915 |
-| Detection threshold | 0.010373 |
-
-These results apply only to the current simulated test samples. They do not represent validated real-world detection accuracy.
-
-## Technologies Used
-
-- Python
-- NumPy
-- SciPy
-- SoundDevice
-- SoundFile
-- Matplotlib
-- Tkinter
-
-## Project Structure
-
-```text
+```
 AetherHound/
-├── data/
-│   ├── normal/
-│   ├── raw/
-│   └── test/
-├── docs/
-│   └── architecture.md
+├── app.py                      Flask backend for the web page
+├── templates/
+│   ├── index.html              Web page: NORMAL / ALERT, history, ML alert
+│   └── index_tabs.html         Web page with tabs (overview, detection, modules, logs)
 ├── src/
-│   ├── generate_data.py
-│   ├── generate_test_samples.py
-│   ├── mock_fan_malware.py
-│   ├── record_audio.py
-│   ├── analyze_data.py
-│   ├── visualize_data.py
-│   ├── spectrogram.py
-│   ├── bandpass_filter.py
-│   ├── verify_filter.py
-│   ├── anomaly_detector.py
-│   ├── frequency_detector.py
-│   ├── cli_waterfall.py
-│   ├── dashboard_v2.py
-│   └── performance_test.py
-├── requirements.txt
-├── README.md
-└── .gitignore
+│   ├── generate_data.py        normal and test audio
+│   ├── generate_test_samples.py  extra normal and test samples
+│   ├── record_audio.py         microphone recording
+│   ├── mock_fan_malware.py     fan pulse simulation -> fan_pulse.csv
+│   ├── analyze_data.py         sample rate, duration, RMS, amplitude
+│   ├── visualize_data.py       waveform graphs
+│   ├── spectrogram.py          STFT spectrograms
+│   ├── bandpass_filter.py      2400-2600 Hz filter
+│   ├── verify_filter.py        checks the filter result
+│   ├── frequency_detector.py   rule-based band RMS detector
+│   ├── anomaly_detector.py     RMS detector (overall RMS)
+│   ├── ml_data.py              audio -> training data for the autoencoder
+│   ├── autoencoder.py          trains the autoencoder
+│   ├── ml_detector.py          autoencoder vs rule-based comparison
+│   ├── alert_monitor.py        ML alert with red flash and buzzer
+│   ├── cli_waterfall.py        terminal spectrum waterfall
+│   ├── dashboard.py            Tkinter dashboard (waveform, live microphone, detection result)
+│   └── performance_test.py     speed check
+├── docs/
+│   └── architecture.md         system architecture
+├── data/                       audio files, fan_pulse.csv, spectrogram images
+├── logs/                       detection and alert logs
+└── requirements.txt
 ```
 
-## Installation
+## Setup
 
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/maryn-cse/aetherhound-project.git
-cd aetherhound-project
 ```
-
-### 2. Create a virtual environment
-
-```bash
 python -m venv venv
-```
-
-### 3. Activate the environment
-
-Windows PowerShell:
-
-```powershell
-.\venv\Scripts\Activate.ps1
-```
-
-### 4. Install dependencies
-
-```bash
+venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-## Running the Project
+Python 3.10 on Windows. `requirements.txt`: numpy, scipy, matplotlib, sounddevice, soundfile,
+flask, torch.
 
-Run the individual Python modules from the project root directory.
+## How to run
 
-Example:
+Run everything from the project root, with the virtual environment active.
 
-```bash
-python src/generate_data.py
+**1. Signals and analysis**
 ```
-
-Run frequency-based detection:
-
-```bash
+python src/generate_test_samples.py
+python src/mock_fan_malware.py
+python src/analyze_data.py
+python src/spectrogram.py
+python src/bandpass_filter.py
 python src/frequency_detector.py
 ```
+Do not run `generate_data.py` again unless you want new audio: it overwrites `normal_01.wav`
+and `test_01.wav`.
 
-Run the CLI waterfall:
+**2. Autoencoder**
+```
+python src/ml_data.py
+python src/autoencoder.py
+python src/ml_detector.py
+```
 
-```bash
+**3. Alert with red flash and buzzer**
+```
+python src/alert_monitor.py data/test/test_02.wav
+```
+
+**4. Terminal waterfall**
+```
 python src/cli_waterfall.py
 ```
 
-Run the desktop dashboard:
-
-```bash
-python src/dashboard_v2.py
+**5. Tkinter dashboard** (test audio waveform, live microphone waveform, run detection)
+```
+python src/dashboard.py
 ```
 
-## Current Limitations
+**6. Web page** (open http://127.0.0.1:5000)
+```
+python app.py
+```
+Choose a file and press ANALYZE for a NORMAL / ALERT result. The ML alert panel replays the
+signal and flashes red with a beep when the autoencoder finds a covert signal. Results are
+saved in `logs/`.
 
-- This is currently a software-only prototype.
-- Synthetic audio signals are used for testing.
-- Microphone recording uses a regular microphone.
-- Actual RF signal monitoring is not implemented.
-- Raspberry Pi and HackRF SDR integration is not implemented.
-- Physical server or rack localisation has not been validated.
-- Machine-learning-based anomaly detection is planned but not yet implemented.
-- Live microphone waveform visualisation is available, but live microphone anomaly detection has not yet been validated.
+## Weekly progress
 
-## Future Enhancements
+| Week | Work |
+|---|---|
+| 1 | Repository, signal generation, microphone recording, analysis, waveforms, mock fan malware |
+| 2 | STFT spectrograms, bandpass filter, rule-based detector, terminal waterfall |
+| 3 | Autoencoder (PyTorch), ML vs rule-based comparison, alert with red flash and buzzer, web page and dashboard |
+| 4 | In progress: refine the model, polish the interface, documentation |
 
-- Implement machine-learning-based anomaly detection using an autoencoder.
-- Improve detection using a larger audio dataset.
-- Evaluate detection accuracy and false-positive rates.
-- Explore live microphone-based anomaly detection.
-- Implement timestamped anomaly logging.
-- Explore SDR hardware integration.
-- Investigate physical signal source localisation.
+## Limitations
 
-## Project Status
+- Software-only prototype: no real RF monitoring and no physical source localisation.
+- The autoencoder is trained on 3 normal files, so it needs more varied normal audio for a
+  proper accuracy and false-alarm test.
+- The autoencoder alert works on audio files, not on the live microphone.
+- The terminal waterfall uses ANSI colour codes, not the `curses` library.
+- This shows the result of the Python detectors only. It is not a real-world threat confirmation.
 
-**Current Progress:** Week 2 development
+## Future work
 
-The current prototype includes audio generation, microphone recording, signal processing, frequency-based anomaly detection, CLI visualisation, and a desktop dashboard.
-
-Further development will focus on improving detection, testing, and exploring machine-learning and hardware integration.
-
-## Author
-
-MaryN
-
-GitHub: https://github.com/maryn-cse/aetherhound-project
+- Train on more varied normal audio and measure accuracy and false positives on a larger dataset.
+- Test signals at other frequencies, which the autoencoder may catch but the 2400-2600 Hz rule cannot.
+- Move the heavy DSP math to C++ for speed.
+- SDR hardware and ultrasonic microphones.

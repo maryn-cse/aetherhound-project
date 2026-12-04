@@ -1,5 +1,7 @@
 numpy
 scipy
+matplotlib
 sounddevice
 soundfile
-matplotlib
+flask
+torch

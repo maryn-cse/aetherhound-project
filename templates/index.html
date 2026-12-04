@@ -33,6 +33,18 @@
   .scroll { overflow-x:auto; }
   .note { color:var(--muted); font-size:.85rem; text-align:center; margin-top:18px; }
   #error { color:#ffb4b4; margin-top:8px; }
+
+  /* ML alert panel */
+  #mlVerdict { text-align:center; border-radius:14px; padding:20px 12px; background:var(--panel); border:1px solid var(--border); margin-top:12px; }
+  #mlVerdict.normal { background:var(--green); border-color:var(--green); }
+  #mlVerdict.alert { background:var(--red); border-color:var(--red); }
+  #mlVerdict .big { font-size:clamp(2rem,8vw,3.2rem); font-weight:800; letter-spacing:3px; }
+  #mlVerdict .msg { margin-top:4px; }
+  @keyframes flashRed { 0%,100% { background:#d62f2f; } 50% { background:#3a0b0b; } }
+  #mlVerdict.flash { animation:flashRed .4s linear infinite; }
+  @keyframes overlayPulse { 0%,100% { background:rgba(214,47,47,0); } 50% { background:rgba(214,47,47,.35); } }
+  #alarmOverlay { position:fixed; inset:0; pointer-events:none; z-index:50; }
+  #alarmOverlay.on { animation:overlayPulse .4s linear infinite; }
 </style>
 </head>
 <body>
@@ -57,6 +69,19 @@
   </div>
 
   <div class="grid" id="details"></div>
+
+  <div class="panel" id="mlPanel" style="margin-top:18px">
+    <h3 style="margin-top:0">ML alert (autoencoder)</h3>
+    <div class="controls">
+      <button id="mlBtn">ML ANALYZE</button>
+      <label><input type="checkbox" id="buzzer" checked> Buzzer</label>
+      <span style="color:var(--muted);font-size:.9rem">Uses the project file chosen above. The signal is replayed; the page flashes red and beeps when the autoencoder finds a covert signal.</span>
+    </div>
+    <div id="mlVerdict"><div class="big">READY</div><div class="msg">Press ML ANALYZE.</div></div>
+    <canvas id="mlChart" width="860" height="190" style="width:100%;margin-top:10px;background:var(--bg);border-radius:8px"></canvas>
+    <div id="mlInfo" style="color:var(--muted);font-size:.9rem;margin-top:6px"></div>
+  </div>
+  <div id="alarmOverlay"></div>
 
   <div class="panel" style="margin-top:18px">
     <h3 style="margin-top:0">Detection history</h3>
@@ -145,6 +170,106 @@ $("analyzeBtn").addEventListener("click", async () => {
   } catch (e) { $("error").textContent = e.message; }
   btn.disabled = false;
 });
+
+/* ---------------- ML alert: replay, red flash and buzzer ---------------- */
+let mlTimer = null, audioCtx = null;
+
+function ensureAudio() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+  } catch (e) {}
+}
+
+function beepSeq(count) {
+  if (!$("buzzer").checked || !audioCtx) return;
+  let t = audioCtx.currentTime;
+  for (let i = 0; i < count; i++) {
+    const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+    osc.type = "square"; osc.frequency.value = 1000;
+    gain.gain.setValueAtTime(0.15, t); gain.gain.setValueAtTime(0, t + 0.2);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(t); osc.stop(t + 0.22);
+    t += 0.35;
+  }
+}
+
+function setMl(cls, big, msg, flashing) {
+  const v = $("mlVerdict");
+  v.className = cls + (flashing ? " flash" : "");
+  v.innerHTML = "";
+  const b = document.createElement("div"); b.className = "big"; b.textContent = big;
+  const m = document.createElement("div"); m.className = "msg"; m.textContent = msg;
+  v.append(b, m);
+  $("alarmOverlay").classList.toggle("on", !!flashing);
+}
+
+function drawChart(d, upto) {
+  const c = $("mlChart"), g = c.getContext("2d"), w = c.width, h = c.height, pad = 22;
+  const n = d.errors.length, maxY = Math.max(Math.max(...d.errors), d.threshold) * 1.15;
+  const x = i => pad + i * (w - 2 * pad) / Math.max(n - 1, 1);
+  const y = v => h - pad - v / maxY * (h - 2 * pad);
+  g.clearRect(0, 0, w, h);
+  g.strokeStyle = "#ffd166"; g.setLineDash([6, 5]); g.lineWidth = 1.5;
+  g.beginPath(); g.moveTo(pad, y(d.threshold)); g.lineTo(w - pad, y(d.threshold)); g.stroke();
+  g.setLineDash([]); g.lineWidth = 2;
+  for (let i = 1; i <= upto; i++) {
+    g.strokeStyle = d.errors[i] > d.threshold ? "#ff5555" : "#00cc99";
+    g.beginPath(); g.moveTo(x(i - 1), y(d.errors[i - 1])); g.lineTo(x(i), y(d.errors[i])); g.stroke();
+  }
+  g.strokeStyle = "rgba(255,85,85,.8)"; g.lineWidth = 1;
+  d.events.forEach(ev => { if (ev.point <= upto) { g.beginPath(); g.moveTo(x(ev.point), pad); g.lineTo(x(ev.point), h - pad); g.stroke(); } });
+  g.fillStyle = "#9fb3c4"; g.font = "12px sans-serif";
+  g.fillText("Reconstruction error (yellow dashed line = threshold)", pad, 14);
+}
+
+async function mlAnalyze() {
+  const btn = $("mlBtn");
+  $("error").textContent = ""; btn.disabled = true;
+  if (mlTimer) { clearInterval(mlTimer); mlTimer = null; }
+  ensureAudio();
+  try {
+    const res = await fetch("/api/ml_analyze", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                 body: JSON.stringify({ path: $("fileSelect").value }) });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || "ML analysis failed");
+
+    const n = d.errors.length, tickMs = 40;
+    const totalMs = Math.min(Math.max(d.duration, 4), 10) * 1000;
+    const perTick = Math.max(1, Math.ceil(n / (totalMs / tickMs)));
+    let pos = 0, next = 0, flashUntil = 0;
+    $("mlInfo").textContent = d.filename + "  |  threshold " + d.threshold.toFixed(3) +
+      "  |  alert = " + d.min_run + "+ columns in a row above it";
+    setMl("normal", "\u2713 NORMAL", "Monitoring...", false);
+    drawChart(d, 0);
+
+    mlTimer = setInterval(() => {
+      const end = Math.min(n - 1, pos + perTick);
+      for (let k = pos; k <= end; k++) {
+        while (next < d.events.length && d.events[next].point <= k) {
+          flashUntil = Date.now() + 1500; beepSeq(2); next++;
+        }
+      }
+      pos = end + 1;
+      drawChart(d, end);
+      if (Date.now() < flashUntil) setMl("alert", "\u26A0 ALERT", "Covert signal detected!", true);
+      else if (pos < n) setMl("normal", "\u2713 NORMAL", "No suspicious pattern", false);
+
+      if (pos >= n) {
+        clearInterval(mlTimer); mlTimer = null; btn.disabled = false;
+        if (d.events.length) {
+          setMl("alert", "\u26A0 ALERT x" + d.events.length, "Alert events saved to logs/ml_alerts.log", false);
+          $("mlInfo").textContent += "  |  events at " + d.events.map(e => e.time + " s").join(", ");
+        } else {
+          setMl("normal", "\u2713 NORMAL", "No alert events in this file", false);
+        }
+      }
+    }, tickMs);
+  } catch (e) {
+    $("error").textContent = e.message; btn.disabled = false;
+  }
+}
+$("mlBtn").addEventListener("click", mlAnalyze);
 
 loadFiles(); loadHistory();
 </script>

@@ -187,5 +187,76 @@ def api_run(filename):
         return jsonify(status="error", message=str(error)), 400
 
 
+# ---------------------------------------------------------------- ML alert (autoencoder)
+ML_LOG_FILE = PROJECT_ROOT / "logs" / "ml_alerts.log"
+ML_HOLD_SECONDS = 1.0      # one alert event covers 1 s after the last high error
+ML_POINTS = 300            # the chart gets at most 300 points
+_ml_cache = {}
+
+
+def _ml_errors(path):
+    """Autoencoder reconstruction error for every spectrogram column of a WAV file.
+    Needs PyTorch and data/ml/autoencoder.pt (python src/ml_data.py, python src/autoencoder.py)."""
+    os.chdir(PROJECT_ROOT)                      # the ML scripts use paths like data/ml/...
+    if str(SRC_DIR) not in sys.path:
+        sys.path.insert(0, str(SRC_DIR))
+    from autoencoder import reconstruction_error
+    from ml_data import NPERSEG, spectrogram_columns
+    from ml_detector import MIN_RUN, load_model
+    if "model" not in _ml_cache:
+        _ml_cache["model"] = load_model()
+    model, threshold, mean, std = _ml_cache["model"]
+    columns = (spectrogram_columns(path) - mean) / std
+    errors = reconstruction_error(model, columns)
+    hop = (NPERSEG // 2) / sf.info(str(path)).samplerate
+    return errors, float(threshold), hop, MIN_RUN
+
+
+def find_ml_events(errors, threshold, hop, min_run, hold=ML_HOLD_SECONDS):
+    """ALERT event = min_run columns in a row above the threshold."""
+    events, run, alert_until, in_event = [], 0, -1.0, False
+    for i, error in enumerate(errors):
+        t = i * hop
+        run = run + 1 if error > threshold else 0
+        if run >= min_run:
+            alert_until = t + hold
+            if not in_event:
+                in_event = True
+                events.append(dict(index=i, time=round(t, 2), error=round(float(error), 3)))
+        elif t > alert_until:
+            in_event = False
+    return events
+
+
+def pool_max(values, points=ML_POINTS):
+    """Shrink a long array for the chart, keeping the peaks."""
+    step = max(1, -(-len(values) // points))
+    return [float(np.max(values[i:i + step])) for i in range(0, len(values), step)], step
+
+
+@app.route("/api/ml_analyze", methods=["POST"])
+def api_ml_analyze():
+    try:
+        path = project_wav((request.get_json(silent=True) or {}).get("path", ""))
+        errors, threshold, hop, min_run = _ml_errors(path)
+        events = find_ml_events(errors, threshold, hop, min_run)
+        pooled, step = pool_max(errors)
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ML_LOG_FILE.parent.mkdir(exist_ok=True)
+        with open(ML_LOG_FILE, "a") as f:
+            for ev in events:
+                f.write(f"{stamp} | ML ALERT | {path.name} | audio time {ev['time']:.2f}s | "
+                        f"error {ev['error']:.3f}\n")
+        for ev in events:
+            ev["point"] = ev["index"] // step
+        return jsonify(filename=path.name, verdict="ALERT" if events else "NORMAL",
+                       timestamp=stamp, threshold=threshold, min_run=min_run, hop=hop,
+                       duration=round(len(errors) * hop, 1), errors=pooled, events=events,
+                       above_pct=round(100.0 * float(np.mean(errors > threshold)), 1))
+    except (Exception, SystemExit) as error:      # SystemExit: model file missing
+        message = str(error) or "ML model is not ready"
+        return jsonify(error=message, message=message), 400
+
+
 if __name__ == "__main__":
     app.run(debug=False)

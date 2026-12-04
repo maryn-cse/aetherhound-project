@@ -1,14 +1,4 @@
-"""AetherHound - Pro Dashboard
 
-One window for the whole project:
-  Overview        detection summary, covert-burst timeline, run-all pipeline
-  Live Detection  real-time waterfall + band-level chart (replay or live microphone)
-  Spectrogram     normal vs test vs bandpass-filtered spectrograms
-  Run Modules     buttons for every script in src/
-  Result Images   latest saved PNG graphs
-
-Put this file in src/ and run:  python src/dashboard_pro.py
-"""
 import glob
 import os
 import subprocess
@@ -38,6 +28,7 @@ SRC = PROJECT_ROOT / "src"
 TEST_FILE = PROJECT_ROOT / "data" / "test" / "test_01.wav"
 NORMAL_FILE = PROJECT_ROOT / "data" / "normal" / "normal_01.wav"
 LOG_FILE = PROJECT_ROOT / "logs" / "detections.log"
+ML_LOG_FILE = PROJECT_ROOT / "logs" / "ml_alerts.log"
 
 NPERSEG = 1024
 MAX_FREQ = 5000
@@ -155,6 +146,70 @@ def write_log(audio_time, level):
     with open(LOG_FILE, "a") as f:
         f.write(f"{stamp} | ALERT | {BAND_LOW}-{BAND_HIGH} Hz | "
                 f"audio time {audio_time:.2f}s | level {level:.1f} dB\n")
+
+
+# ---------------------------------------------------------------- ML alert logic
+def beep():
+    """Local buzzer: short beep on Windows, terminal bell elsewhere."""
+    try:
+        import winsound
+        winsound.Beep(1000, 250)
+    except ImportError:
+        sys.stdout.write("\a")
+        sys.stdout.flush()
+
+
+def write_ml_log(filename, audio_time, error):
+    ML_LOG_FILE.parent.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open(ML_LOG_FILE, "a") as f:
+        f.write(f"{stamp} | ML ALERT | {filename} | audio time {audio_time:.2f}s | "
+                f"error {error:.3f}\n")
+
+
+def load_ml_errors(path):
+    """Autoencoder reconstruction error for every spectrogram column of a WAV file.
+    Needs PyTorch and data/ml/autoencoder.pt (python src/ml_data.py, python src/autoencoder.py)."""
+    from autoencoder import reconstruction_error
+    from ml_data import spectrogram_columns
+    from ml_detector import MIN_RUN, load_model
+    model, threshold, mean, std = load_model()
+    columns = (spectrogram_columns(path) - mean) / std
+    errors = reconstruction_error(model, columns)
+    hop = (NPERSEG // 2) / sf.info(str(path)).samplerate
+    return errors, float(threshold), hop, MIN_RUN
+
+
+def ml_new_state(errors, threshold, hop):
+    return dict(errors=errors, threshold=threshold, hop=hop, i=0, run=0,
+                alert_until=-1.0, last_beep=-1e9, in_event=False, events=[])
+
+
+def ml_advance(state, count, min_run, hold, cooldown, on_event, on_beep):
+    """Process the next `count` columns. ALERT = min_run columns in a row above the threshold.
+    Returns dict(time, error, alert, done)."""
+    errors = state["errors"]
+    t, e = 0.0, 0.0
+    for _ in range(count):
+        if state["i"] >= len(errors):
+            break
+        i = state["i"]
+        t, e = i * state["hop"], float(errors[i])
+        state["run"] = state["run"] + 1 if e > state["threshold"] else 0
+        if state["run"] >= min_run:
+            state["alert_until"] = t + hold
+            if not state["in_event"]:
+                state["in_event"] = True
+                state["events"].append((t, e))
+                on_event(t, e)
+            if t - state["last_beep"] > cooldown:
+                state["last_beep"] = t
+                on_beep()
+        elif t > state["alert_until"]:
+            state["in_event"] = False
+        state["i"] += 1
+    return dict(time=t, error=e, alert=t <= state["alert_until"],
+                done=state["i"] >= len(errors))
 
 
 # =====================================================================
@@ -625,6 +680,138 @@ for label, cmd, colour, fg in [
               cursor="hand2").pack(side="left", padx=5)
 
 # =====================================================================
+# Tab: ML Alert (autoencoder + red flash + buzzer)
+# =====================================================================
+ml_tab = ttk.Frame(notebook)
+notebook.add(ml_tab, text="ML Alert")
+
+ML_HOLD, ML_COOLDOWN, ML_TICK_MS = 1.0, 1.5, 33
+ml_state = dict(running=False, after_id=None, data=None, name="")
+ml_buzzer = tk.BooleanVar(value=True)
+
+ml_names = sorted(
+    str(p.relative_to(PROJECT_ROOT)).replace("\\", "/")
+    for folder in (NORMAL_FILE.parent, TEST_FILE.parent) for p in folder.glob("*.wav")
+    if not p.name.startswith("filtered"))
+
+ml_top = tk.Frame(ml_tab, bg=BG)
+ml_top.pack(pady=(14, 4))
+tk.Label(ml_top, text="Audio file:", fg=TEXT, bg=BG).pack(side="left", padx=4)
+ml_choice = ttk.Combobox(ml_top, values=ml_names, state="readonly", width=34)
+ml_choice.pack(side="left", padx=4)
+if ml_names:
+    ml_choice.current(0)
+tk.Checkbutton(ml_top, text="Buzzer", variable=ml_buzzer, fg=TEXT, bg=BG, selectcolor=PANEL,
+               activebackground=BG, activeforeground=TEXT).pack(side="left", padx=10)
+
+ml_verdict = tk.Label(ml_tab, text="READY", font=("Arial", 46, "bold"), bg=PANEL, fg=YELLOW, pady=14)
+ml_verdict.pack(fill="x", padx=20, pady=(8, 2))
+ml_message = tk.Label(ml_tab, text="Choose a file and press START ML MONITOR", fg=TEXT, bg=BG,
+                      font=("Arial", 11))
+ml_message.pack()
+
+ml_fig = Figure(figsize=(10, 3.2), dpi=100)
+ml_ax = ml_fig.add_subplot(111)
+(ml_line,) = ml_ax.plot([], [], color="#00CC99", linewidth=1.2, label="Reconstruction error")
+ml_thr = ml_ax.axhline(0, color=YELLOW, linestyle="--", label="Threshold", visible=False)
+ml_ax.set_xlabel("Time (s)")
+ml_ax.set_ylabel("Error")
+ml_ax.set_title("Autoencoder reconstruction error")
+ml_ax.grid(True, alpha=0.2)
+ml_ax.legend(facecolor=PANEL, labelcolor=TEXT, loc="upper right")
+style_axes(ml_fig, ml_ax)
+ml_fig.tight_layout()
+ml_canvas = FigureCanvasTkAgg(ml_fig, master=ml_tab)
+ml_canvas.get_tk_widget().pack(pady=4)
+
+ml_info = tk.Label(ml_tab, text="", fg=TEXT, bg=BG, font=("Consolas", 10))
+ml_info.pack()
+
+
+def ml_stop():
+    ml_state["running"] = False
+    if ml_state["after_id"] is not None:
+        root.after_cancel(ml_state["after_id"])
+        ml_state["after_id"] = None
+
+
+def ml_on_event(t, e):
+    write_ml_log(ml_state["name"], t, e)
+    log(f"[ML ALERT] {ml_state['name']} at {t:.2f} s (error {e:.3f})")
+
+
+def ml_on_beep():
+    if ml_buzzer.get():
+        threading.Thread(target=beep, daemon=True).start()
+
+
+def ml_tick():
+    if not ml_state["running"]:
+        return
+    st = ml_state["data"]
+    count = max(1, round(ML_TICK_MS / 1000 / st["hop"]))
+    r = ml_advance(st, count, ml_state["min_run"], ML_HOLD, ML_COOLDOWN, ml_on_event, ml_on_beep)
+
+    if r["alert"]:                                   # flashes 5 times a second
+        flash = int(time.perf_counter() * 5) % 2 == 0
+        ml_verdict.config(text="ALERT", bg=RED if flash else "#3a0b0b", fg=TEXT if flash else RED)
+        ml_message.config(text="Covert signal detected!")
+    else:
+        ml_verdict.config(text="NORMAL", bg="#0B6E4F", fg=TEXT)
+        ml_message.config(text="No suspicious pattern")
+
+    n = st["i"]
+    ml_line.set_data(ml_state["times"][:n], st["errors"][:n])
+    ml_canvas.draw_idle()
+    ml_info.config(text=f"t = {r['time']:.2f} s  |  error = {r['error']:.3f}  |  "
+                        f"threshold = {st['threshold']:.3f}  |  alert events = {len(st['events'])}")
+
+    if r["done"]:
+        ml_state["running"] = False
+        events = len(st["events"])
+        if events:
+            ml_verdict.config(text=f"ALERT x{events}", bg=RED, fg=TEXT)
+            ml_message.config(text=f"Finished: {events} alert event(s) saved to logs/ml_alerts.log")
+        else:
+            ml_verdict.config(text="NORMAL", bg="#0B6E4F", fg=TEXT)
+            ml_message.config(text="Finished: no alert events")
+        set_status("ML MONITOR FINISHED")
+        return
+    ml_state["after_id"] = root.after(ML_TICK_MS, ml_tick)
+
+
+def ml_start():
+    ml_stop()
+    name = ml_choice.get()
+    if not name:
+        log("[ERROR] No audio file selected")
+        return
+    try:
+        errors, threshold, hop, min_run = load_ml_errors(PROJECT_ROOT / name)
+    except BaseException as error:                   # includes SystemExit from load_model
+        log(f"[ML ERROR] {error}")
+        ml_message.config(text="ML model not ready - run ml_data.py and autoencoder.py first")
+        return
+    ml_state.update(running=True, data=ml_new_state(errors, threshold, hop), name=Path(name).name,
+                    min_run=min_run, times=np.arange(len(errors)) * hop)
+    ml_ax.set_xlim(0, max(len(errors) * hop, 1e-3))
+    ml_ax.set_ylim(0, max(float(errors.max()), threshold) * 1.15)
+    ml_thr.set_ydata([threshold, threshold])
+    ml_thr.set_visible(True)
+    ml_line.set_data([], [])
+    set_status(f"ML MONITOR RUNNING ({ml_state['name']})")
+    ml_tick()
+
+
+ml_btns = tk.Frame(ml_tab, bg=BG)
+ml_btns.pack(pady=(8, 16))
+tk.Button(ml_btns, text="START ML MONITOR", command=ml_start, bg="#00CC99", fg=BG,
+          font=("Arial", 10, "bold"), padx=14, pady=4, cursor="hand2").pack(side="left", padx=6)
+tk.Button(ml_btns, text="STOP", command=lambda: (ml_stop(), ml_message.config(text="Stopped")),
+          bg="#CC5555", fg=TEXT, font=("Arial", 10, "bold"), padx=14, pady=4,
+          cursor="hand2").pack(side="left", padx=6)
+
+# =====================================================================
 # Tab 3: Spectrograms
 # =====================================================================
 spec_tab = ttk.Frame(notebook)
@@ -752,6 +939,7 @@ notebook.bind("<<NotebookTabChanged>>", on_tab_changed)
 
 def on_close():
     wf_stop()
+    ml_stop()
     root.destroy()
 
 
