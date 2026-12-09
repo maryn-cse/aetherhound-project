@@ -1,6 +1,6 @@
 # AetherHound - Air-Gapped Signal Anomaly Detection
 
-Cybersecurity Internship Project | Infotact Solutions | Project 1
+Cybersecurity Internship Project | Infotact Solutions | Project 
 
 AetherHound detects **covert channels** in air-gapped servers. Malware on an air-gapped
 machine can make the CPU fan pulse in a pattern (like Morse code). A microphone or radio
@@ -19,7 +19,7 @@ with a normal microphone.
 | Signal processing | Waveforms, STFT spectrograms, 2400-2600 Hz bandpass filter |
 | Rule-based detector | Band RMS compared with a threshold from the normal samples |
 | ML detector | Autoencoder (PyTorch) trained only on normal audio |
-| Alerts | Terminal alert with red flash and buzzer, alert log with timestamps |
+| Alerts | Terminal alert with red flash and buzzer, alert log with the time and frequency of every covert burst |
 | Interfaces | Terminal waterfall, Tkinter dashboard, Flask web page |
 
 ## How detection works
@@ -55,9 +55,36 @@ are flagged. `test_01` is flagged in every column, because the whole file is dif
 the normal audio, not only the burst. This is a small test: the autoencoder is trained on only
 3 normal files, so the 0 % false alarm is measured on its own training data.
 
+The alert monitor finds each covert burst as a separate event. For `test_02.wav` it found
+9 bursts, one every second, each at about 2498 Hz (the simulated burst is at 2500 Hz; the
+accuracy is about 43 Hz because of the spectrogram window size). Every event is saved in
+`logs/ml_alerts.log` with the time and the frequency.
+
 ![Spectrogram of normal and test audio](data/test/spectrogram.png)
 
 ![Autoencoder training loss](data/ml/training_loss.png)
+
+## Evaluation on changed and new signals
+
+`src/evaluate.py` changes the 3 normal files (quieter, louder, extra noise) and adds covert
+bursts at 5 frequencies and 3 levels. The full tables are in `docs/evaluation_results.md`.
+
+| | Rule-based | Autoencoder |
+|---|---|---|
+| False alarms on changed normal sound (9 files) | 0 | 1 |
+| Loud bursts (100 % of RMS), 5 frequencies (15 files) | 3 (only 2500 Hz) | 10 (all frequencies) |
+| Medium bursts (20 % of RMS) (15 files) | 3 (only 2500 Hz) | 0 |
+| Weak bursts (5 % of RMS) (15 files) | 0 | 0 |
+
+- The autoencoder finds loud bursts at all 5 frequencies and estimates the frequency well
+  (991, 1507, 2498, 3488 and 4479 Hz). The rule-based detector only looks at 2400-2600 Hz.
+- The rule-based detector is better for medium bursts at 2500 Hz and had no false alarms.
+  The autoencoder error is an average over all 117 frequency bins, so a narrow burst is
+  diluted. It also raised a false alarm on one quieter normal file, so it is sensitive to the
+  sound level.
+- Both detectors missed weak bursts.
+- The base audio is the 3 files the model was trained on, so this is a robustness test, not a
+  test on new recordings. Each row has only 3 files.
 
 ## Project structure
 
@@ -84,10 +111,14 @@ AetherHound/
 │   ├── ml_detector.py          autoencoder vs rule-based comparison
 │   ├── alert_monitor.py        ML alert with red flash and buzzer
 │   ├── cli_waterfall.py        terminal spectrum waterfall
+│   ├── evaluate.py             evaluation on changed normal sound and bursts at other frequencies
 │   ├── dashboard.py            Tkinter dashboard (waveform, live microphone, detection result)
 │   └── performance_test.py     speed check
+├── tests/
+│   └── test_detection.py       18 unit tests for the detection and alert logic
 ├── docs/
-│   └── architecture.md         system architecture
+│   ├── architecture.md         system architecture
+│   └── evaluation_results.md   tables from src/evaluate.py
 ├── data/                       audio files, fan_pulse.csv, spectrogram images
 ├── logs/                       detection and alert logs
 └── requirements.txt
@@ -131,6 +162,10 @@ python src/ml_detector.py
 ```
 python src/alert_monitor.py data/test/test_02.wav
 ```
+Example line in `logs/ml_alerts.log`:
+```
+2026-12-05 11:19:18 | ML ALERT | test_02.wav | audio time 1.06s | frequency 2498 Hz | error 1.804
+```
 
 **4. Terminal waterfall**
 ```
@@ -150,6 +185,17 @@ Choose a file and press ANALYZE for a NORMAL / ALERT result. The ML alert panel 
 signal and flashes red with a beep when the autoencoder finds a covert signal. Results are
 saved in `logs/`.
 
+**7. Evaluation** (writes `docs/evaluation_results.md`)
+```
+python src/evaluate.py
+```
+
+**8. Tests**
+```
+python -m unittest discover -s tests -v
+```
+18 unit tests check the detection and alert logic.
+
 ## Weekly progress
 
 | Week | Work |
@@ -157,7 +203,7 @@ saved in `logs/`.
 | 1 | Repository, signal generation, microphone recording, analysis, waveforms, mock fan malware |
 | 2 | STFT spectrograms, bandpass filter, rule-based detector, terminal waterfall |
 | 3 | Autoencoder (PyTorch), ML vs rule-based comparison, alert with red flash and buzzer, web page and dashboard |
-| 4 | In progress: refine the model, polish the interface, documentation |
+| 4 | Log of every covert burst with time and frequency, evaluation on changed signals, 18 unit tests, documentation |
 
 ## Limitations
 
@@ -165,6 +211,8 @@ saved in `logs/`.
 - The autoencoder is trained on 3 normal files, so it needs more varied normal audio for a
   proper accuracy and false-alarm test.
 - The autoencoder alert works on audio files, not on the live microphone.
+- The autoencoder is sensitive to the sound level and can miss medium-strength bursts.
+- Both detectors miss weak bursts.
 - The terminal waterfall uses ANSI colour codes, not the `curses` library.
 - This shows the result of the Python detectors only. It is not a real-world threat confirmation.
 
@@ -172,5 +220,6 @@ saved in `logs/`.
 
 - Train on more varied normal audio and measure accuracy and false positives on a larger dataset.
 - Test signals at other frequencies, which the autoencoder may catch but the 2400-2600 Hz rule cannot.
+- Make the autoencoder less sensitive to the sound level (normalise the level, train on louder and quieter audio).
 - Move the heavy DSP math to C++ for speed.
 - SDR hardware and ultrasonic microphones.
