@@ -10,7 +10,7 @@ TEST_DIR = BASE_DIR / "data" / "test"
 NORMAL_DIR.mkdir(parents=True, exist_ok=True)
 TEST_DIR.mkdir(parents=True, exist_ok=True)
 
-SAMPLE_RATE = 44100
+SAMPLE_RATE = 44100 
 DURATION = 10
 
 
